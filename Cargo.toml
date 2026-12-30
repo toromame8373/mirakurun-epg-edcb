@@ -1,0 +1,8 @@
+[package]
+name = "mirakurun-epg-edcb"
+version = "1.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 2
+strip = true
