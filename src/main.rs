@@ -21,7 +21,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 
 // ---------- ログ (コンソール + 任意でファイル) ----------
 static LOG_PATH: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
@@ -390,6 +390,8 @@ pub(crate) struct Config {
     pub(crate) interval_hours: f64,
     pub(crate) fetch_on_start: bool,
     pub(crate) retry_minutes: u32,
+    /// セットアップウィザード完了済みか (未完了なら常駐開始時に表示)
+    pub(crate) setup_done: bool,
     pub(crate) tsid_override: HashMap<(u16, u16), u16>,
 }
 impl Default for Config {
@@ -405,6 +407,7 @@ impl Default for Config {
             interval_hours: 6.0,
             fetch_on_start: true,
             retry_minutes: 10,
+            setup_done: false,
             tsid_override: HashMap::new(),
         }
     }
@@ -469,6 +472,7 @@ pub(crate) fn load_config(path: &Path) -> Result<Config, String> {
             }
             "fetchonstart" => cfg.fetch_on_start = value != "0",
             "retryminutes" => cfg.retry_minutes = value.parse().unwrap_or(10).clamp(1, 1440),
+            "setupdone" => cfg.setup_done = value != "0",
             _ => {}
         }
     }
@@ -490,6 +494,7 @@ pub(crate) fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
         ("IntervalHours", format!("{}", cfg.interval_hours)),
         ("FetchOnStart", if cfg.fetch_on_start { "1".into() } else { "0".into() }),
         ("RetryMinutes", cfg.retry_minutes.to_string()),
+        ("SetupDone", if cfg.setup_done { "1".into() } else { "0".into() }),
     ];
     let existing = if path.exists() {
         read_text_file(path).unwrap_or_default()
@@ -1625,6 +1630,7 @@ fn send_reload_epg(host: &str, port: u16) -> Result<(), String> {
 #[derive(Clone)]
 pub(crate) struct Args {
     pub(crate) tray: bool,
+    pub(crate) setup: bool,
     pub(crate) config: Option<PathBuf>,
     pub(crate) dry_run: bool,
     pub(crate) from_files: Option<PathBuf>,
@@ -1636,6 +1642,7 @@ pub(crate) struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         tray: false,
+        setup: false,
         config: None,
         dry_run: false,
         from_files: None,
@@ -1653,6 +1660,10 @@ fn parse_args() -> Result<Args, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--tray" => args.tray = true,
+            "--setup" => {
+                args.tray = true;
+                args.setup = true;
+            }
             "--once" => args.tray = false,
             "--config" => args.config = it.next().map(PathBuf::from),
             "--dry-run" => args.dry_run = true,
@@ -1669,6 +1680,7 @@ fn parse_args() -> Result<Args, String> {
                      MirakurunのEPGをEDCB(EpgTimer)の番組表へ一括投入します。\n\n\
                      使い方:\n\
                      \x20 mirakurun-epg-edcb.exe            タスクトレイに常駐 (右クリックで設定・取得)\n\
+                     \x20 mirakurun-epg-edcb.exe --setup    セットアップウィザードを表示して常駐\n\
                      \x20 mirakurun-epg-edcb.exe --once     1回だけ取得して終了\n\
                      \x20 mirakurun-epg-edcb.exe --dry-run  取得と生成だけして書き込まない\n\
                      設定はトレイメニューの「設定」か、exeと同じフォルダの mirakurun-epg-edcb.ini で行えます。",
