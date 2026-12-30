@@ -1,7 +1,9 @@
 // タスクトレイ (通知領域) 常駐。外部クレートなしでWin32 APIを直接呼ぶ。
-// 右クリックメニュー: 今すぐ取得 / 設定 / 最終取得・結果 /
+// 右クリックメニュー: 今すぐ取得 / 設定 / セットアップ / 最終取得・結果 /
 // Windows起動時に自動開始 (チェック表示) / ログを開く / 終了。
-// 設定画面でもスタートアップ登録を切り替えられる。
+// 初回 (SetupDone未設定) はセットアップウィザードを表示し、
+// 自動検出 (EDCBフォルダ / BonDriver_Mirakurun設定 / LANスキャン) の
+// 成否と出所を画面とログの両方に出す。
 
 #![allow(non_snake_case, dead_code)]
 
@@ -30,7 +32,8 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_APP: u32 = 0x8000;
 const WM_TRAYICON: u32 = WM_APP + 1;
-const WM_FETCH_DONE: u32 = WM_APP + 2;
+const WM_DETECT_DONE: u32 = WM_APP + 3;
+const WM_TEST_DONE: u32 = WM_APP + 4;
 
 const WS_OVERLAPPED: u32 = 0x00000000;
 const WS_CAPTION: u32 = 0x00C00000;
@@ -42,6 +45,8 @@ const WS_BORDER: u32 = 0x00800000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const BS_PUSHBUTTON: u32 = 0x00000000;
 const BS_AUTOCHECKBOX: u32 = 0x00000003;
+const BS_GROUPBOX: u32 = 0x00000007;
+const SS_LEFT: u32 = 0x00000000;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const BST_CHECKED: usize = 1;
@@ -68,6 +73,8 @@ const NIIF_ERROR: u32 = 0x00000003;
 const MB_OK: u32 = 0x00000000;
 const MB_ICONINFORMATION: u32 = 0x00000040;
 const MB_ICONERROR: u32 = 0x00000010;
+const MB_YESNO: u32 = 0x00000004;
+const IDYES: i32 = 6;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const HKEY_CURRENT_USER: usize = 0x80000001;
 const KEY_QUERY_VALUE: u32 = 0x0001;
@@ -85,10 +92,19 @@ const ID_SETTINGS: usize = 1002;
 const ID_STARTUP: usize = 1003;
 const ID_OPEN_LOG: usize = 1004;
 const ID_EXIT: usize = 1005;
+const ID_SETUP: usize = 1006;
 const ID_SAVE: usize = 2001;
 const ID_CANCEL: usize = 2002;
 const ID_BROWSE: usize = 2003;
 const ID_AUTODETECT: usize = 2004;
+const ID_TEST: usize = 2005;
+const ID_OPEN_SETUP: usize = 2006;
+const ID_WIZ_BACK: usize = 3001;
+const ID_WIZ_NEXT: usize = 3002;
+const ID_WIZ_CANCEL: usize = 3003;
+const ID_WIZ_BROWSE: usize = 3004;
+const ID_WIZ_TEST: usize = 3005;
+const ID_WIZ_DETECT: usize = 3006;
 const TIMER_ID: usize = 1;
 
 #[repr(C)]
@@ -186,6 +202,8 @@ extern "system" {
     fn PostQuitMessage(code: i32);
     fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
     fn DestroyWindow(hwnd: HWND) -> i32;
+    fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
     fn UpdateWindow(hwnd: HWND) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
@@ -210,6 +228,12 @@ extern "system" {
     fn CreateBitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: *const c_void) -> *mut c_void;
     fn DeleteObject(obj: *mut c_void) -> i32;
     fn GetStockObject(index: i32) -> *mut c_void;
+    fn CreateFontW(
+        height: i32, width: i32, escapement: i32, orientation: i32, weight: i32,
+        italic: u32, underline: u32, strikeout: u32, charset: u32,
+        out_precision: u32, clip_precision: u32, quality: u32,
+        pitch_and_family: u32, face: *const u16,
+    ) -> *mut c_void;
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -281,6 +305,40 @@ struct State {
     ctl_retry: usize,
     ctl_fetch_on_start: usize,
     ctl_startup: usize,
+    ctl_status: usize,
+    ctl_test_btn: usize,
+    ctl_detect_btn: usize,
+    // セットアップウィザード
+    wizard_hwnd: usize,
+    wiz_page: u32,
+    wiz_title: usize,
+    wiz_desc: usize,
+    wiz_edcb_label: usize,
+    wiz_edcb: usize,
+    wiz_browse: usize,
+    wiz_url_label: usize,
+    wiz_url: usize,
+    wiz_test_btn: usize,
+    wiz_detect_btn: usize,
+    wiz_status: usize,
+    wiz_interval_label: usize,
+    wiz_interval: usize,
+    wiz_retry_label: usize,
+    wiz_retry: usize,
+    wiz_fetch_chk: usize,
+    wiz_startup_chk: usize,
+    wiz_summary: usize,
+    wiz_fetch_now_chk: usize,
+    wiz_cancel: usize,
+    wiz_back: usize,
+    wiz_next: usize,
+    // 自動検出 / 接続テスト (スレッド結果の受け渡し)
+    detecting: bool,
+    detect_target: Option<UiTarget>,
+    detect_outcome: Option<DetectOutcome>,
+    testing: bool,
+    test_target: Option<UiTarget>,
+    test_result: Option<String>,
 }
 static STATE: OnceLock<Mutex<Option<State>>> = OnceLock::new();
 fn state() -> &'static Mutex<Option<State>> {
@@ -501,6 +559,7 @@ fn start_fetch() {
     std::thread::spawn(move || {
         let args = Args {
             tray: false,
+            setup: false,
             config: Some(config_path),
             dry_run: false,
             from_files: None,
@@ -576,10 +635,29 @@ fn choose_folder(owner: HWND, title: &str) -> Option<PathBuf> {
     }
 }
 
-// ---------- 設定画面 ----------
+// ---------- 設定画面 / セットアップウィザード 共通 ----------
+fn make_font(px: i32, bold: bool) -> *mut c_void {
+    unsafe {
+        CreateFontW(
+            -px, 0, 0, 0,
+            if bold { 700 } else { 400 },
+            0, 0, 0, 1, // DEFAULT_CHARSET
+            0, 0, 0, 0,
+            wide("Yu Gothic UI").as_ptr(),
+        )
+    }
+}
+
 fn create_control(
     class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32,
     parent: HWND, id: usize,
+) -> HWND {
+    create_control_font(class, text, style, x, y, w, h, parent, id, 15, false)
+}
+
+fn create_control_font(
+    class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32,
+    parent: HWND, id: usize, px: i32, bold: bool,
 ) -> HWND {
     unsafe {
         let hwnd = CreateWindowExW(
@@ -588,11 +666,276 @@ fn create_control(
             x, y, w, h, parent, id as HMENU,
             GetModuleHandleW(std::ptr::null()), std::ptr::null_mut(),
         );
-        SendMessageW(hwnd, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
+        // フォントハンドルはプロセス寿命の間使うので意図的に保持する (数個のみ)
+        SendMessageW(hwnd, WM_SETFONT, make_font(px, bold) as usize, 1);
         hwnd
     }
 }
 
+fn centered(w: i32, h: i32) -> (i32, i32) {
+    unsafe {
+        let sw = GetSystemMetrics(0); // SM_CXSCREEN
+        let sh = GetSystemMetrics(1); // SM_CYSCREEN
+        (((sw - w) / 2).max(0), ((sh - h) / 2).max(0))
+    }
+}
+
+fn set_text(ctl: usize, text: &str) {
+    if ctl != 0 {
+        unsafe { SetWindowTextW(ctl as HWND, wide(text).as_ptr()) };
+    }
+}
+fn show_ctl(ctl: usize, show: bool) {
+    if ctl != 0 {
+        unsafe { ShowWindow(ctl as HWND, if show { SW_SHOW } else { SW_HIDE }) };
+    }
+}
+fn enable_ctl(ctl: usize, on: bool) {
+    if ctl != 0 {
+        unsafe { EnableWindow(ctl as HWND, if on { 1 } else { 0 }) };
+    }
+}
+fn control_text(hwnd: usize) -> String {
+    let mut buf = [0u16; 1024];
+    if hwnd != 0 {
+        unsafe { GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
+    }
+    from_wide(&buf).trim().to_string()
+}
+fn control_checked(hwnd: usize) -> bool {
+    hwnd != 0 && unsafe { SendMessageW(hwnd as HWND, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize
+}
+fn set_checked(ctl: usize, on: bool) {
+    if ctl != 0 {
+        unsafe { SendMessageW(ctl as HWND, BM_SETCHECK, if on { BST_CHECKED } else { 0 }, 0) };
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum UiTarget {
+    Settings,
+    Wizard,
+}
+
+struct DetectOutcome {
+    edcb: Option<PathBuf>,
+    edcb_source: String,
+    mira: detect::MirakurunDetect,
+}
+
+/// 自動検出をスレッドで実行し、結果を画面とログの両方に出す。
+fn start_detect(target: UiTarget) {
+    let (main_hwnd, existing_url, edcb_hint) = {
+        let mut guard = state().lock().unwrap();
+        let Some(st) = guard.as_mut() else { return };
+        if st.detecting {
+            return;
+        }
+        st.detecting = true;
+        st.detect_target = Some(target);
+        let (url_ctl, edcb_ctl) = match target {
+            UiTarget::Settings => (st.ctl_url, st.ctl_edcb),
+            UiTarget::Wizard => (st.wiz_url, st.wiz_edcb),
+        };
+        (
+            st.hwnd,
+            detect::normalize_url(&control_text(url_ctl)),
+            control_text(edcb_ctl),
+        )
+    };
+    set_detect_status(target, "自動検出中... EDCBフォルダとMirakurunを探しています");
+    set_detect_busy_ui(target, true);
+    log_line("自動検出を開始しました");
+    std::thread::spawn(move || {
+        // EDCB: 現在の入力が正しければそれを尊重、無ければ候補の先頭
+        let hint = PathBuf::from(&edcb_hint);
+        let (edcb, edcb_source) = if !edcb_hint.is_empty() && detect::valid_edcb_folder(&hint) {
+            log_line(&format!("自動検出: EDCBフォルダ {} (現在の設定)", edcb_hint));
+            (Some(hint), "現在の設定".to_string())
+        } else {
+            let folders = detect::detect_edcb_folders();
+            match folders.len() {
+                0 => {
+                    log_line("自動検出: EDCBフォルダが見つかりませんでした");
+                    (None, "見つかりませんでした。「参照...」で選んでください".to_string())
+                }
+                1 => {
+                    log_line(&format!("自動検出: EDCBフォルダ {} が見つかりました", folders[0].display()));
+                    (Some(folders[0].clone()), "自動検出".to_string())
+                }
+                n => {
+                    log_line(&format!("自動検出: EDCBフォルダ候補が{}件あります。先頭を提示します", n));
+                    for f in &folders {
+                        log_line(&format!("  候補: {}", f.display()));
+                    }
+                    (
+                        Some(folders[0].clone()),
+                        format!("自動検出 (候補{}件の先頭。違う場合は「参照...」で変更)", n),
+                    )
+                }
+            }
+        };
+        let mira = detect::detect_mirakurun(&existing_url, edcb.as_deref());
+        {
+            let mut guard = state().lock().unwrap();
+            if let Some(st) = guard.as_mut() {
+                st.detect_outcome = Some(DetectOutcome { edcb, edcb_source, mira });
+            }
+        }
+        unsafe { PostMessageW(main_hwnd as HWND, WM_DETECT_DONE, 0, 0) };
+    });
+}
+
+fn set_detect_status(target: UiTarget, text: &str) {
+    let ctl = {
+        let guard = state().lock().unwrap();
+        match guard.as_ref() {
+            Some(st) => match target {
+                UiTarget::Settings => st.ctl_status,
+                UiTarget::Wizard => st.wiz_status,
+            },
+            None => 0,
+        }
+    };
+    set_text(ctl, text);
+}
+
+fn set_detect_busy_ui(target: UiTarget, busy: bool) {
+    let (detect_btn, test_btn, next_btn) = {
+        let guard = state().lock().unwrap();
+        match guard.as_ref() {
+            Some(st) => match target {
+                UiTarget::Settings => (st.ctl_detect_btn, st.ctl_test_btn, 0),
+                UiTarget::Wizard => (st.wiz_detect_btn, st.wiz_test_btn, st.wiz_next),
+            },
+            None => (0, 0, 0),
+        }
+    };
+    enable_ctl(detect_btn, !busy);
+    enable_ctl(test_btn, !busy);
+    if next_btn != 0 {
+        enable_ctl(next_btn, !busy);
+    }
+}
+
+fn apply_detect_done() {
+    let (target, outcome) = {
+        let mut guard = state().lock().unwrap();
+        let Some(st) = guard.as_mut() else { return };
+        st.detecting = false;
+        (st.detect_target.take(), st.detect_outcome.take())
+    };
+    let (Some(target), Some(outcome)) = (target, outcome) else { return };
+    let (edcb_ctl, url_ctl) = {
+        let guard = state().lock().unwrap();
+        match guard.as_ref() {
+            Some(st) => match target {
+                UiTarget::Settings => (st.ctl_edcb, st.ctl_url),
+                UiTarget::Wizard => (st.wiz_edcb, st.wiz_url),
+            },
+            None => (0, 0),
+        }
+    };
+    let mut lines: Vec<String> = Vec::new();
+    match &outcome.edcb {
+        Some(p) => {
+            set_text(edcb_ctl, &p.display().to_string());
+            lines.push(format!("EDCBフォルダ: {} ({})", p.display(), outcome.edcb_source));
+        }
+        None => lines.push(format!("EDCBフォルダ: {}", outcome.edcb_source)),
+    }
+    match &outcome.mira.url {
+        Some(url) => {
+            set_text(url_ctl, url);
+            if outcome.mira.responded {
+                lines.push(format!(
+                    "Mirakurun: {} ({}) 接続OK{}",
+                    url,
+                    outcome.mira.source,
+                    outcome
+                        .mira
+                        .version
+                        .as_ref()
+                        .map(|v| format!(" / バージョン {}", v))
+                        .unwrap_or_default()
+                ));
+            } else {
+                lines.push(format!(
+                    "Mirakurun: {} ({}) ただし応答しません。起動しているか確認してください",
+                    url, outcome.mira.source
+                ));
+            }
+        }
+        None => lines.push("Mirakurun: 見つかりませんでした。URLを入力して「接続テスト」してください".to_string()),
+    }
+    let summary = lines.join("\r\n");
+    log_line(&format!("自動検出結果: {}", lines.join(" / ")));
+    set_detect_status(target, &summary);
+    set_detect_busy_ui(target, false);
+    if target == UiTarget::Wizard {
+        refresh_wizard_page_status();
+    }
+}
+
+/// 接続テストをスレッドで実行し、結果を画面とログに出す。
+fn start_test(target: UiTarget) {
+    let (main_hwnd, url) = {
+        let mut guard = state().lock().unwrap();
+        let Some(st) = guard.as_mut() else { return };
+        if st.testing || st.detecting {
+            return;
+        }
+        let url_ctl = match target {
+            UiTarget::Settings => st.ctl_url,
+            UiTarget::Wizard => st.wiz_url,
+        };
+        let url = detect::normalize_url(&control_text(url_ctl));
+        if url.is_empty() {
+            drop(guard);
+            set_detect_status(target, "Mirakurun URLが空です。入力してください");
+            return;
+        }
+        set_text(url_ctl, &url);
+        st.testing = true;
+        st.test_target = Some(target);
+        (st.hwnd, url)
+    };
+    set_detect_status(target, &format!("接続テスト中... {}", url));
+    set_detect_busy_ui(target, true);
+    std::thread::spawn(move || {
+        let version = detect::probe_mirakurun_version(&url, Duration::from_secs(3));
+        let text = match &version {
+            Some(v) => format!("接続OK: {} (Mirakurun {})", url, v),
+            None => format!(
+                "接続失敗: {} が応答しません。Mirakurunの起動・URL・ポートを確認してください",
+                url
+            ),
+        };
+        log_line(&format!("接続テスト: {}", text));
+        {
+            let mut guard = state().lock().unwrap();
+            if let Some(st) = guard.as_mut() {
+                st.test_result = Some(text);
+            }
+        }
+        unsafe { PostMessageW(main_hwnd as HWND, WM_TEST_DONE, 0, 0) };
+    });
+}
+
+fn apply_test_done() {
+    let (target, text) = {
+        let mut guard = state().lock().unwrap();
+        let Some(st) = guard.as_mut() else { return };
+        st.testing = false;
+        (st.test_target.take(), st.test_result.take())
+    };
+    if let (Some(target), Some(text)) = (target, text) {
+        set_detect_status(target, &text);
+        set_detect_busy_ui(target, false);
+    }
+}
+
+// ---------- 設定画面 ----------
 fn open_settings() {
     let (parent, cfg) = {
         let guard = state().lock().unwrap();
@@ -621,33 +964,49 @@ fn open_settings() {
             lpszClassName: class.as_ptr(),
         };
         RegisterClassW(&wc);
+        let (x, y) = centered(660, 560);
         let hwnd = CreateWindowExW(
             0, class.as_ptr(), wide("mirakurun-epg-edcb 設定").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            200, 200, 560, 430, parent, std::ptr::null_mut(),
+            x, y, 660, 560, parent, std::ptr::null_mut(),
             GetModuleHandleW(std::ptr::null()), std::ptr::null_mut(),
         );
         if hwnd.is_null() {
             return;
         }
-        let label = |text: &str, y: i32| create_control("STATIC", text, 0, 16, y, 150, 22, hwnd, 0);
-        label("Mirakurun URL", 18);
-        let ctl_url = create_control("EDIT", &cfg.mirakurun_url, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 170, 16, 360, 24, hwnd, 0);
-        label("EDCBフォルダ", 56);
-        let ctl_edcb = create_control("EDIT", &cfg.edcb_folder, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 170, 54, 280, 24, hwnd, 0);
-        create_control("BUTTON", "参照...", BS_PUSHBUTTON | WS_TABSTOP, 458, 54, 72, 24, hwnd, ID_BROWSE);
-        label("取得間隔 (時間)", 94);
-        let ctl_interval = create_control("EDIT", &format!("{}", cfg.interval_hours), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 170, 92, 80, 24, hwnd, 0);
-        label("失敗時リトライ (分)", 132);
-        let ctl_retry = create_control("EDIT", &cfg.retry_minutes.to_string(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 170, 130, 80, 24, hwnd, 0);
-        let ctl_fetch = create_control("BUTTON", "起動時にEPG取得する", BS_AUTOCHECKBOX | WS_TABSTOP, 170, 168, 240, 24, hwnd, 0);
-        SendMessageW(ctl_fetch, BM_SETCHECK, if cfg.fetch_on_start { BST_CHECKED } else { 0 }, 0);
-        let ctl_startup = create_control("BUTTON", "Windows起動時に自動開始する", BS_AUTOCHECKBOX | WS_TABSTOP, 170, 200, 280, 24, hwnd, 0);
-        SendMessageW(ctl_startup, BM_SETCHECK, if startup_registered() { BST_CHECKED } else { 0 }, 0);
-        create_control("STATIC", "※スタートアップ登録は「保存」で反映されます", 0, 170, 228, 340, 22, hwnd, 0);
-        create_control("BUTTON", "自動検出", BS_PUSHBUTTON | WS_TABSTOP, 16, 330, 110, 30, hwnd, ID_AUTODETECT);
-        create_control("BUTTON", "保存", BS_PUSHBUTTON | WS_TABSTOP, 340, 330, 90, 30, hwnd, ID_SAVE);
-        create_control("BUTTON", "キャンセル", BS_PUSHBUTTON | WS_TABSTOP, 440, 330, 90, 30, hwnd, ID_CANCEL);
+        create_control_font("STATIC", "設定", 0, 24, 16, 200, 30, hwnd, 0, 22, true);
+        create_control("STATIC", "MirakurunのEPGをEDCB (EpgTimer) の番組表へ投入します", 0, 24, 48, 560, 22, hwnd, 0);
+
+        // 接続先グループ
+        create_control("BUTTON", "接続先", BS_GROUPBOX, 20, 82, 604, 196, hwnd, 0);
+        create_control("STATIC", "EDCBフォルダ", 0, 40, 116, 130, 24, hwnd, 0);
+        let ctl_edcb = create_control("EDIT", &cfg.edcb_folder, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 176, 112, 340, 28, hwnd, 0);
+        create_control("BUTTON", "参照...", BS_PUSHBUTTON | WS_TABSTOP, 524, 112, 84, 28, hwnd, ID_BROWSE);
+        create_control("STATIC", "Mirakurun URL", 0, 40, 158, 130, 24, hwnd, 0);
+        let ctl_url = create_control("EDIT", &cfg.mirakurun_url, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 176, 154, 340, 28, hwnd, 0);
+        let ctl_test_btn = create_control("BUTTON", "接続テスト", BS_PUSHBUTTON | WS_TABSTOP, 524, 154, 84, 28, hwnd, ID_TEST);
+        let ctl_detect_btn = create_control("BUTTON", "自動検出", BS_PUSHBUTTON | WS_TABSTOP, 176, 196, 120, 30, hwnd, ID_AUTODETECT);
+        create_control("STATIC", "BonDriver_Mirakurunの設定も探します", 0, 308, 200, 300, 24, hwnd, 0);
+        let ctl_status = create_control(
+            "STATIC",
+            "「自動検出」で接続先を探し、「接続テスト」でMirakurunへの接続を確認できます",
+            SS_LEFT, 40, 236, 568, 36, hwnd, 0,
+        );
+
+        // 自動取得グループ
+        create_control("BUTTON", "自動取得", BS_GROUPBOX, 20, 292, 604, 150, hwnd, 0);
+        create_control("STATIC", "取得間隔 (時間)", 0, 40, 326, 130, 24, hwnd, 0);
+        let ctl_interval = create_control("EDIT", &format!("{}", cfg.interval_hours), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 176, 322, 80, 28, hwnd, 0);
+        create_control("STATIC", "失敗時リトライ (分)", 0, 292, 326, 150, 24, hwnd, 0);
+        let ctl_retry = create_control("EDIT", &cfg.retry_minutes.to_string(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 448, 322, 80, 28, hwnd, 0);
+        let ctl_fetch = create_control("BUTTON", "起動時にEPG取得する", BS_AUTOCHECKBOX | WS_TABSTOP, 40, 364, 260, 26, hwnd, 0);
+        set_checked(ctl_fetch as usize, cfg.fetch_on_start);
+        let ctl_startup = create_control("BUTTON", "Windows起動時に自動開始する (スタートアップ登録)", BS_AUTOCHECKBOX | WS_TABSTOP, 40, 398, 460, 26, hwnd, 0);
+        set_checked(ctl_startup as usize, startup_registered());
+
+        create_control("BUTTON", "セットアップ...", BS_PUSHBUTTON | WS_TABSTOP, 20, 466, 140, 34, hwnd, ID_OPEN_SETUP);
+        create_control("BUTTON", "保存", BS_PUSHBUTTON | WS_TABSTOP, 424, 466, 96, 34, hwnd, ID_SAVE);
+        create_control("BUTTON", "キャンセル", BS_PUSHBUTTON | WS_TABSTOP, 528, 466, 96, 34, hwnd, ID_CANCEL);
         {
             let mut guard = state().lock().unwrap();
             if let Some(st) = guard.as_mut() {
@@ -658,6 +1017,9 @@ fn open_settings() {
                 st.ctl_retry = ctl_retry as usize;
                 st.ctl_fetch_on_start = ctl_fetch as usize;
                 st.ctl_startup = ctl_startup as usize;
+                st.ctl_status = ctl_status as usize;
+                st.ctl_test_btn = ctl_test_btn as usize;
+                st.ctl_detect_btn = ctl_detect_btn as usize;
             }
         }
         ShowWindow(hwnd, SW_SHOW);
@@ -666,111 +1028,88 @@ fn open_settings() {
     }
 }
 
-fn control_text(hwnd: usize) -> String {
-    let mut buf = [0u16; 1024];
-    unsafe {
-        GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32);
+/// 設定画面/ウィザードの入力をConfigへ反映して保存する。エラー文字列を返す。
+fn apply_and_save(cfg: Config, startup_on: bool) -> Result<(), String> {
+    let config_path = {
+        let guard = state().lock().unwrap();
+        match guard.as_ref() {
+            Some(st) => st.config_path.clone(),
+            None => return Err("内部状態がありません".into()),
+        }
+    };
+    let mut errors: Vec<String> = Vec::new();
+    if let Err(e) = save_config(&config_path, &cfg) {
+        errors.push(e);
     }
-    from_wide(&buf).trim().to_string()
-}
-fn control_checked(hwnd: usize) -> bool {
-    unsafe { SendMessageW(hwnd as HWND, BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+    if startup_on != startup_registered() {
+        if let Err(e) = set_startup_registered(startup_on) {
+            errors.push(e);
+        } else {
+            log_line(if startup_on {
+                "スタートアップに登録しました"
+            } else {
+                "スタートアップ登録を削除しました"
+            });
+        }
+    }
+    if errors.is_empty() {
+        let mut guard = state().lock().unwrap();
+        if let Some(st) = guard.as_mut() {
+            st.cfg = cfg;
+            if !st.fetching {
+                st.next_due = Instant::now()
+                    + Duration::from_secs_f64(st.cfg.interval_hours * 3600.0);
+            }
+        }
+        log_line("設定を保存しました");
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
             match w & 0xFFFF {
-                ID_CANCEL => {
-                    DestroyWindow(hwnd);
-                }
+                ID_CANCEL => { DestroyWindow(hwnd); }
                 ID_BROWSE => {
                     if let Some(folder) = choose_folder(hwnd, "EDCBのフォルダ (EpgTimerSrv.exeのある場所) を選んでください") {
                         let ctl = state().lock().unwrap().as_ref().map(|st| st.ctl_edcb).unwrap_or(0);
-                        if ctl != 0 {
-                            SetWindowTextW(ctl as HWND, wide(&folder.display().to_string()).as_ptr());
-                        }
+                        set_text(ctl, &folder.display().to_string());
+                        set_detect_status(UiTarget::Settings, &format!("EDCBフォルダ: {} (手動選択)", folder.display()));
+                        log_line(&format!("EDCBフォルダを手動選択: {}", folder.display()));
                     }
                 }
-                ID_AUTODETECT => {
-                    let (ctl_url, ctl_edcb, cur_url) = {
-                        let guard = state().lock().unwrap();
-                        match guard.as_ref() {
-                            Some(st) => (st.ctl_url, st.ctl_edcb, control_text(st.ctl_url)),
-                            None => (0, 0, String::new()),
-                        }
-                    };
-                    let mut found: Vec<String> = Vec::new();
-                    let folders = detect::detect_edcb_folders();
-                    if let Some(first) = folders.first() {
-                        if ctl_edcb != 0 {
-                            SetWindowTextW(ctl_edcb as HWND, wide(&first.display().to_string()).as_ptr());
-                        }
-                        found.push(format!("EDCBフォルダ: {}", first.display()));
-                        if folders.len() > 1 {
-                            found.push(format!("(他に候補{}件あり。違う場合は参照で選んでください)", folders.len() - 1));
-                        }
-                    } else {
-                        found.push("EDCBフォルダ: 見つかりませんでした".to_string());
-                    }
-                    match detect::detect_mirakurun_url(&cur_url) {
-                        Some(url) => {
-                            if ctl_url != 0 {
-                                SetWindowTextW(ctl_url as HWND, wide(&url).as_ptr());
-                            }
-                            found.push(format!("Mirakurun URL: {}", url));
-                        }
-                        None => found.push("Mirakurun URL: 見つかりませんでした (手入力してください)".to_string()),
-                    }
-                    MessageBoxW(hwnd, wide(&found.join("\n")).as_ptr(), wide("自動検出").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                ID_AUTODETECT => start_detect(UiTarget::Settings),
+                ID_TEST => start_test(UiTarget::Settings),
+                ID_OPEN_SETUP => {
+                    DestroyWindow(hwnd);
+                    open_wizard();
                 }
                 ID_SAVE => {
-                    let (mut cfg, config_path, startup_on) = {
+                    let (mut cfg, startup_on) = {
                         let guard = state().lock().unwrap();
                         let Some(st) = guard.as_ref() else { return 0 };
                         let mut cfg = st.cfg.clone();
-                        cfg.mirakurun_url = control_text(st.ctl_url).trim_end_matches('/').to_string();
+                        cfg.mirakurun_url = detect::normalize_url(&control_text(st.ctl_url));
                         cfg.edcb_folder = control_text(st.ctl_edcb);
                         cfg.interval_hours = control_text(st.ctl_interval)
                             .parse::<f64>().unwrap_or(6.0).clamp(0.1, 168.0);
                         cfg.retry_minutes = control_text(st.ctl_retry)
                             .parse().unwrap_or(10).clamp(1, 1440);
                         cfg.fetch_on_start = control_checked(st.ctl_fetch_on_start);
-                        (cfg, st.config_path.clone(), control_checked(st.ctl_startup))
+                        cfg.setup_done = true;
+                        (cfg, control_checked(st.ctl_startup))
                     };
                     if cfg.mirakurun_url.is_empty() {
                         cfg.mirakurun_url = "http://127.0.0.1:40772".to_string();
                     }
-                    let mut errors: Vec<String> = Vec::new();
-                    if let Err(e) = save_config(&config_path, &cfg) {
-                        errors.push(e);
-                    }
-                    if startup_on != startup_registered() {
-                        if let Err(e) = set_startup_registered(startup_on) {
-                            errors.push(e);
-                        } else {
-                            log_line(if startup_on {
-                                "スタートアップに登録しました"
-                            } else {
-                                "スタートアップ登録を削除しました"
-                            });
+                    match apply_and_save(cfg, startup_on) {
+                        Ok(()) => { DestroyWindow(hwnd); }
+                        Err(e) => {
+                            MessageBoxW(hwnd, wide(&e).as_ptr(), wide("保存エラー").as_ptr(), MB_OK | MB_ICONERROR);
                         }
-                    }
-                    if errors.is_empty() {
-                        {
-                            let mut guard = state().lock().unwrap();
-                            if let Some(st) = guard.as_mut() {
-                                st.cfg = cfg;
-                                if !st.fetching {
-                                    st.next_due = Instant::now()
-                                        + Duration::from_secs_f64(st.cfg.interval_hours * 3600.0);
-                                }
-                            }
-                        }
-                        log_line("設定を保存しました");
-                        DestroyWindow(hwnd);
-                    } else {
-                        MessageBoxW(hwnd, wide(&errors.join("\n")).as_ptr(), wide("保存エラー").as_ptr(), MB_OK | MB_ICONERROR);
                     }
                 }
                 _ => {}
@@ -792,6 +1131,373 @@ unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: L
     }
 }
 
+// ---------- セットアップウィザード ----------
+fn open_wizard() {
+    let (parent, cfg) = {
+        let guard = state().lock().unwrap();
+        let Some(st) = guard.as_ref() else { return };
+        if st.wizard_hwnd != 0 {
+            unsafe {
+                ShowWindow(st.wizard_hwnd as HWND, SW_SHOW);
+                SetForegroundWindow(st.wizard_hwnd as HWND);
+            }
+            return;
+        }
+        (st.hwnd as HWND, st.cfg.clone())
+    };
+    unsafe {
+        let class = wide("MirakurunEpgWizard");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wizard_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: (5 + 1) as *mut c_void,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let (x, y) = centered(680, 560);
+        let hwnd = CreateWindowExW(
+            0, class.as_ptr(), wide("mirakurun-epg-edcb セットアップ").as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            x, y, 680, 560, parent, std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()), std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let wiz_title = create_control_font("STATIC", "", 0, 28, 20, 600, 34, hwnd, 0, 22, true);
+        let wiz_desc = create_control("STATIC", "", SS_LEFT, 28, 62, 612, 66, hwnd, 0);
+
+        // ページ1: EDCBフォルダ
+        let wiz_edcb_label = create_control("STATIC", "EDCBフォルダ", 0, 28, 146, 140, 24, hwnd, 0);
+        let wiz_edcb = create_control("EDIT", &cfg.edcb_folder, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 28, 176, 470, 30, hwnd, 0);
+        let wiz_browse = create_control("BUTTON", "参照...", BS_PUSHBUTTON | WS_TABSTOP, 508, 176, 96, 30, hwnd, ID_WIZ_BROWSE);
+
+        // ページ2: Mirakurun URL
+        let wiz_url_label = create_control("STATIC", "Mirakurun URL", 0, 28, 146, 160, 24, hwnd, 0);
+        let wiz_url = create_control("EDIT", &cfg.mirakurun_url, WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 28, 176, 470, 30, hwnd, 0);
+        let wiz_test_btn = create_control("BUTTON", "接続テスト", BS_PUSHBUTTON | WS_TABSTOP, 508, 176, 96, 30, hwnd, ID_WIZ_TEST);
+
+        // 共通: 自動検出ボタンと状態表示
+        let wiz_detect_btn = create_control("BUTTON", "自動検出", BS_PUSHBUTTON | WS_TABSTOP, 28, 222, 130, 32, hwnd, ID_WIZ_DETECT);
+        let wiz_status = create_control("STATIC", "", SS_LEFT, 28, 268, 612, 92, hwnd, 0);
+
+        // ページ3: 取得設定
+        let wiz_interval_label = create_control("STATIC", "取得間隔 (時間)", 0, 28, 146, 150, 24, hwnd, 0);
+        let wiz_interval = create_control("EDIT", &format!("{}", cfg.interval_hours), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 188, 142, 90, 28, hwnd, 0);
+        let wiz_retry_label = create_control("STATIC", "失敗時リトライ (分)", 0, 28, 190, 150, 24, hwnd, 0);
+        let wiz_retry = create_control("EDIT", &cfg.retry_minutes.to_string(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 188, 186, 90, 28, hwnd, 0);
+        let wiz_fetch_chk = create_control("BUTTON", "起動時にEPG取得する", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 238, 300, 28, hwnd, 0);
+        set_checked(wiz_fetch_chk as usize, cfg.fetch_on_start);
+        let wiz_startup_chk = create_control("BUTTON", "Windows起動時に自動開始する (スタートアップ登録)", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 278, 520, 28, hwnd, 0);
+        set_checked(wiz_startup_chk as usize, startup_registered());
+
+        // ページ4: 完了
+        let wiz_summary = create_control("STATIC", "", SS_LEFT, 28, 146, 612, 170, hwnd, 0);
+        let wiz_fetch_now_chk = create_control("BUTTON", "完了したら今すぐEPG取得する", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 330, 340, 28, hwnd, 0);
+        set_checked(wiz_fetch_now_chk as usize, true);
+
+        // ナビゲーション
+        let wiz_cancel = create_control("BUTTON", "キャンセル", BS_PUSHBUTTON | WS_TABSTOP, 28, 466, 110, 36, hwnd, ID_WIZ_CANCEL);
+        let wiz_back = create_control("BUTTON", "戻る", BS_PUSHBUTTON | WS_TABSTOP, 404, 466, 100, 36, hwnd, ID_WIZ_BACK);
+        let wiz_next = create_control("BUTTON", "次へ", BS_PUSHBUTTON | WS_TABSTOP, 516, 466, 110, 36, hwnd, ID_WIZ_NEXT);
+        {
+            let mut guard = state().lock().unwrap();
+            if let Some(st) = guard.as_mut() {
+                st.wizard_hwnd = hwnd as usize;
+                st.wiz_page = 1;
+                st.wiz_title = wiz_title as usize;
+                st.wiz_desc = wiz_desc as usize;
+                st.wiz_edcb_label = wiz_edcb_label as usize;
+                st.wiz_edcb = wiz_edcb as usize;
+                st.wiz_browse = wiz_browse as usize;
+                st.wiz_url_label = wiz_url_label as usize;
+                st.wiz_url = wiz_url as usize;
+                st.wiz_test_btn = wiz_test_btn as usize;
+                st.wiz_detect_btn = wiz_detect_btn as usize;
+                st.wiz_status = wiz_status as usize;
+                st.wiz_interval_label = wiz_interval_label as usize;
+                st.wiz_interval = wiz_interval as usize;
+                st.wiz_retry_label = wiz_retry_label as usize;
+                st.wiz_retry = wiz_retry as usize;
+                st.wiz_fetch_chk = wiz_fetch_chk as usize;
+                st.wiz_startup_chk = wiz_startup_chk as usize;
+                st.wiz_summary = wiz_summary as usize;
+                st.wiz_fetch_now_chk = wiz_fetch_now_chk as usize;
+                st.wiz_cancel = wiz_cancel as usize;
+                st.wiz_back = wiz_back as usize;
+                st.wiz_next = wiz_next as usize;
+            }
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+    show_wizard_page(1);
+    log_line("セットアップウィザードを表示しました");
+    // 開いた時点で自動検出を走らせ、成否を画面に出す
+    start_detect(UiTarget::Wizard);
+}
+
+fn show_wizard_page(page: u32) {
+    let st = {
+        let mut guard = state().lock().unwrap();
+        let Some(st) = guard.as_mut() else { return };
+        st.wiz_page = page;
+        // ハンドルをコピーしてロックを離す
+        (
+            st.wiz_title, st.wiz_desc, st.wiz_edcb_label, st.wiz_edcb, st.wiz_browse,
+            st.wiz_url_label, st.wiz_url, st.wiz_test_btn, st.wiz_detect_btn, st.wiz_status,
+            st.wiz_interval_label, st.wiz_interval, st.wiz_retry_label, st.wiz_retry,
+            st.wiz_fetch_chk, st.wiz_startup_chk, st.wiz_summary, st.wiz_fetch_now_chk,
+            st.wiz_back, st.wiz_next,
+        )
+    };
+    let (title, desc, edcb_label, edcb, browse, url_label, url, test_btn, detect_btn, status,
+        interval_label, interval, retry_label, retry, fetch_chk, startup_chk, summary,
+        fetch_now_chk, back, next) = st;
+    let p1 = page == 1;
+    let p2 = page == 2;
+    let p3 = page == 3;
+    let p4 = page == 4;
+    for (ctl, show) in [
+        (edcb_label, p1), (edcb, p1), (browse, p1),
+        (url_label, p2), (url, p2), (test_btn, p2),
+        (detect_btn, p1 || p2), (status, p1 || p2),
+        (interval_label, p3), (interval, p3), (retry_label, p3), (retry, p3),
+        (fetch_chk, p3), (startup_chk, p3),
+        (summary, p4), (fetch_now_chk, p4),
+    ] {
+        show_ctl(ctl, show);
+    }
+    enable_ctl(back, page > 1);
+    match page {
+        1 => {
+            set_text(title, "セットアップ (1/4) EDCBフォルダ");
+            set_text(desc, "MirakurunのEPGをEDCB (EpgTimer) の番組表へ投入します。\r\nまずEDCBのフォルダ (EpgTimerSrv.exeのある場所) を確認してください。自動検出の結果が入っています。");
+            set_text(next, "次へ");
+        }
+        2 => {
+            set_text(title, "セットアップ (2/4) Mirakurun");
+            set_text(desc, "MirakurunのURLを確認してください。BonDriver_Mirakurunの設定ファイルがあれば、そこから自動で取得します。「接続テスト」で応答を確認できます。");
+            set_text(next, "次へ");
+        }
+        3 => {
+            set_text(title, "セットアップ (3/4) 自動取得");
+            set_text(desc, "EPGを自動で取得する間隔と、Windows起動時の自動開始を選んでください。あとからトレイメニューの「設定」で変更できます。");
+            set_text(next, "次へ");
+        }
+        _ => {
+            set_text(title, "セットアップ (4/4) 完了");
+            set_text(desc, "この内容で保存します。よければ「完了」を押してください。");
+            set_text(next, "完了");
+            refresh_wizard_summary();
+        }
+    }
+}
+
+/// 検出完了後、現在のページに応じた案内を状態欄へ足す。
+fn refresh_wizard_page_status() {
+    // 状態欄には検出結果が入っているので上書きしない。ページ表示だけ整える。
+    let page = {
+        let guard = state().lock().unwrap();
+        guard.as_ref().map(|st| st.wiz_page).unwrap_or(1)
+    };
+    if page == 4 {
+        refresh_wizard_summary();
+    }
+}
+
+fn refresh_wizard_summary() {
+    let (summary_ctl, edcb, url, interval, retry, fetch, startup) = {
+        let guard = state().lock().unwrap();
+        let Some(st) = guard.as_ref() else { return };
+        (
+            st.wiz_summary,
+            control_text(st.wiz_edcb),
+            detect::normalize_url(&control_text(st.wiz_url)),
+            control_text(st.wiz_interval),
+            control_text(st.wiz_retry),
+            control_checked(st.wiz_fetch_chk),
+            control_checked(st.wiz_startup_chk),
+        )
+    };
+    set_text(
+        summary_ctl,
+        &format!(
+            "EDCBフォルダ: {}\r\nMirakurun URL: {}\r\n取得間隔: {}時間 / 失敗時リトライ: {}分\r\n起動時にEPG取得: {}\r\nWindows起動時に自動開始: {}",
+            if edcb.is_empty() { "(未指定)" } else { &edcb },
+            if url.is_empty() { "(未指定)" } else { &url },
+            interval,
+            retry,
+            if fetch { "する" } else { "しない" },
+            if startup { "する" } else { "しない" },
+        ),
+    );
+}
+
+fn wizard_next(hwnd: HWND) {
+    let page = {
+        let guard = state().lock().unwrap();
+        guard.as_ref().map(|st| st.wiz_page).unwrap_or(1)
+    };
+    match page {
+        1 => {
+            let edcb = {
+                let guard = state().lock().unwrap();
+                guard.as_ref().map(|st| control_text(st.wiz_edcb)).unwrap_or_default()
+            };
+            if edcb.is_empty() {
+                unsafe {
+                    MessageBoxW(hwnd, wide("EDCBフォルダを指定してください。「参照...」で選べます。").as_ptr(), wide("セットアップ").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                }
+                return;
+            }
+            if !detect::valid_edcb_folder(std::path::Path::new(&edcb)) {
+                let r = unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        wide("指定されたフォルダにEpgTimerSrv.exe / Common.ini / ChSet5.txt が見つかりません。\nこのまま続けますか?").as_ptr(),
+                        wide("セットアップ").as_ptr(),
+                        MB_YESNO | MB_ICONINFORMATION,
+                    )
+                };
+                if r != IDYES {
+                    return;
+                }
+                log_line(&format!("セットアップ: EDCBフォルダ {} は判定に合わないがユーザーが継続を選択", edcb));
+            }
+            show_wizard_page(2);
+        }
+        2 => {
+            let url = {
+                let guard = state().lock().unwrap();
+                guard.as_ref().map(|st| detect::normalize_url(&control_text(st.wiz_url))).unwrap_or_default()
+            };
+            if url.is_empty() {
+                unsafe {
+                    MessageBoxW(hwnd, wide("Mirakurun URLを入力してください (例: http://192.168.1.10:40772)。").as_ptr(), wide("セットアップ").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                }
+                return;
+            }
+            let url_ctl = state().lock().unwrap().as_ref().map(|st| st.wiz_url).unwrap_or(0);
+            set_text(url_ctl, &url);
+            show_wizard_page(3);
+        }
+        3 => show_wizard_page(4),
+        _ => finish_wizard(hwnd),
+    }
+}
+
+fn finish_wizard(hwnd: HWND) {
+    let (mut cfg, startup_on, fetch_now) = {
+        let guard = state().lock().unwrap();
+        let Some(st) = guard.as_ref() else { return };
+        let mut cfg = st.cfg.clone();
+        cfg.edcb_folder = control_text(st.wiz_edcb);
+        cfg.mirakurun_url = detect::normalize_url(&control_text(st.wiz_url));
+        cfg.interval_hours = control_text(st.wiz_interval)
+            .parse::<f64>().unwrap_or(6.0).clamp(0.1, 168.0);
+        cfg.retry_minutes = control_text(st.wiz_retry)
+            .parse().unwrap_or(10).clamp(1, 1440);
+        cfg.fetch_on_start = control_checked(st.wiz_fetch_chk);
+        cfg.setup_done = true;
+        (
+            cfg,
+            control_checked(st.wiz_startup_chk),
+            control_checked(st.wiz_fetch_now_chk),
+        )
+    };
+    if cfg.mirakurun_url.is_empty() {
+        cfg.mirakurun_url = "http://127.0.0.1:40772".to_string();
+    }
+    log_line(&format!(
+        "セットアップ完了: EDCB={} Mirakurun={} 間隔={}時間 起動時取得={} スタートアップ={}",
+        cfg.edcb_folder,
+        cfg.mirakurun_url,
+        cfg.interval_hours,
+        if cfg.fetch_on_start { "する" } else { "しない" },
+        if startup_on { "登録" } else { "なし" }
+    ));
+    match apply_and_save(cfg, startup_on) {
+        Ok(()) => {
+            unsafe { DestroyWindow(hwnd) };
+            let main_hwnd = state().lock().unwrap().as_ref().map(|st| st.hwnd).unwrap_or(0);
+            if main_hwnd != 0 {
+                tray_balloon(
+                    main_hwnd as HWND,
+                    "mirakurun-epg-edcb",
+                    if fetch_now {
+                        "セットアップ完了。EPG取得を開始します"
+                    } else {
+                        "セットアップ完了。タスクトレイに常駐しています"
+                    },
+                    false,
+                );
+            }
+            if fetch_now {
+                start_fetch();
+            }
+        }
+        Err(e) => {
+            unsafe {
+                MessageBoxW(hwnd, wide(&e).as_ptr(), wide("保存エラー").as_ptr(), MB_OK | MB_ICONERROR);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn wizard_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            match w & 0xFFFF {
+                ID_WIZ_CANCEL => {
+                    log_line("セットアップをキャンセルしました (トレイメニューの「セットアップ...」から再開できます)");
+                    DestroyWindow(hwnd);
+                }
+                ID_WIZ_BACK => {
+                    let page = state().lock().unwrap().as_ref().map(|st| st.wiz_page).unwrap_or(1);
+                    if page > 1 {
+                        show_wizard_page(page - 1);
+                    }
+                }
+                ID_WIZ_NEXT => wizard_next(hwnd),
+                ID_WIZ_BROWSE => {
+                    if let Some(folder) = choose_folder(hwnd, "EDCBのフォルダ (EpgTimerSrv.exeのある場所) を選んでください") {
+                        let ctl = state().lock().unwrap().as_ref().map(|st| st.wiz_edcb).unwrap_or(0);
+                        set_text(ctl, &folder.display().to_string());
+                        set_detect_status(UiTarget::Wizard, &format!("EDCBフォルダ: {} (手動選択)", folder.display()));
+                        log_line(&format!("セットアップ: EDCBフォルダを手動選択 {}", folder.display()));
+                    }
+                }
+                ID_WIZ_DETECT => start_detect(UiTarget::Wizard),
+                ID_WIZ_TEST => start_test(UiTarget::Wizard),
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            log_line("セットアップを閉じました (トレイメニューの「セットアップ...」から再開できます)");
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            let mut guard = state().lock().unwrap();
+            if let Some(st) = guard.as_mut() {
+                st.wizard_hwnd = 0;
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+
 // ---------- トレイメニュー ----------
 fn show_menu(hwnd: HWND) {
     let (fetching, last_time, last_result) = {
@@ -806,6 +1512,7 @@ fn show_menu(hwnd: HWND) {
         let fetch_flags = if fetching { MF_STRING | MF_GRAYED } else { MF_STRING };
         AppendMenuW(menu, fetch_flags, ID_FETCH_NOW, wide(if fetching { "EPG取得中..." } else { "今すぐEPG取得" }).as_ptr());
         AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide("設定...").as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_SETUP, wide("セットアップ...").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let last = if last_time.is_empty() {
             "最終取得: まだありません".to_string()
@@ -852,6 +1559,14 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
         return 0;
     }
     match msg {
+        WM_DETECT_DONE => {
+            apply_detect_done();
+            0
+        }
+        WM_TEST_DONE => {
+            apply_test_done();
+            0
+        }
         WM_TRAYICON => {
             match l as u32 {
                 WM_RBUTTONUP | WM_LBUTTONUP => show_menu(hwnd),
@@ -864,6 +1579,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
             match w & 0xFFFF {
                 ID_FETCH_NOW => start_fetch(),
                 ID_SETTINGS => open_settings(),
+                ID_SETUP => open_wizard(),
                 ID_STARTUP => {
                     let on = !startup_registered();
                     match set_startup_registered(on) {
@@ -933,63 +1649,6 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
     }
 }
 
-// ---------- 初回自動検出 ----------
-/// 検出して設定を補う。手入力が必要なら true を返す (設定画面を開く)。
-fn initial_detect(cfg: &mut Config, ini_existed: bool) -> bool {
-    let mut need_settings = false;
-    let edcb_ok = !cfg.edcb_folder.is_empty()
-        && detect::valid_edcb_folder(std::path::Path::new(&cfg.edcb_folder));
-    if !edcb_ok {
-        let folders = detect::detect_edcb_folders();
-        match folders.len() {
-            1 => {
-                cfg.edcb_folder = folders[0].display().to_string();
-                log_line(&format!("自動検出: EDCBフォルダ {}", cfg.edcb_folder));
-            }
-            0 => {
-                log_line("自動検出: EDCBフォルダが見つかりません。フォルダ選択で指定してください");
-                match choose_folder(std::ptr::null_mut(), "EDCBのフォルダ (EpgTimerSrv.exeのある場所) を選んでください") {
-                    Some(folder) => {
-                        cfg.edcb_folder = folder.display().to_string();
-                    }
-                    None => need_settings = true,
-                }
-            }
-            _ => {
-                log_line(&format!(
-                    "自動検出: EDCBフォルダ候補が{}件あります。フォルダ選択で指定してください",
-                    folders.len()
-                ));
-                for f in &folders {
-                    log_line(&format!("  候補: {}", f.display()));
-                }
-                match choose_folder(std::ptr::null_mut(), "EDCBのフォルダ候補が複数あります。正しいフォルダを選んでください") {
-                    Some(folder) => {
-                        cfg.edcb_folder = folder.display().to_string();
-                    }
-                    None => {
-                        cfg.edcb_folder = folders[0].display().to_string();
-                        need_settings = true;
-                    }
-                }
-            }
-        }
-    }
-    if !ini_existed || cfg.mirakurun_url.is_empty() {
-        match detect::detect_mirakurun_url(&cfg.mirakurun_url) {
-            Some(url) => {
-                cfg.mirakurun_url = url;
-                log_line(&format!("自動検出: Mirakurun URL {}", cfg.mirakurun_url));
-            }
-            None => {
-                log_line("自動検出: Mirakurunが見つかりません。設定画面でURLを入力してください");
-                need_settings = true;
-            }
-        }
-    }
-    need_settings
-}
-
 pub(crate) fn run_tray(args: Args) -> Result<(), String> {
     unsafe {
         // 常駐時はコンソール窓を出さない (CLI実行時はそのまま)
@@ -1012,12 +1671,12 @@ pub(crate) fn run_tray(args: Args) -> Result<(), String> {
             .config
             .clone()
             .unwrap_or_else(|| exe_dir().join("mirakurun-epg-edcb.ini"));
-        let ini_existed = config_path.exists();
-        let mut cfg = load_config(&config_path)?;
-        let need_settings = initial_detect(&mut cfg, ini_existed);
-        // 検出結果と既定値 (間隔等) をiniへ保存して次回から自動
-        if let Err(e) = save_config(&config_path, &cfg) {
-            log_line(&format!("警告: 設定を保存できません: {}", e));
+        let cfg = load_config(&config_path)?;
+        // 初回 (SetupDone未設定) と --setup 指定時はウィザードを表示する。
+        // 検出はウィザードを開いてから非同期に走らせ、成否を画面に出す。
+        let need_wizard = args.setup || !cfg.setup_done;
+        if need_wizard {
+            log_line("初回セットアップが必要です。ウィザードを表示します");
         }
         log_line(&format!(
             "常駐開始: Mirakurun={} EDCB={} 間隔={}時間 起動時取得={}",
@@ -1051,7 +1710,10 @@ pub(crate) fn run_tray(args: Args) -> Result<(), String> {
             return Err("ウィンドウを作成できません".into());
         }
         ShowWindow(hwnd, SW_HIDE);
-        let next_due = if cfg.fetch_on_start {
+        let next_due = if need_wizard {
+            // セットアップ完了までは自動取得しない (完了時に選択できる)
+            Instant::now() + Duration::from_secs_f64(cfg.interval_hours * 3600.0)
+        } else if cfg.fetch_on_start {
             Instant::now() + Duration::from_secs(3)
         } else {
             Instant::now() + Duration::from_secs_f64(cfg.interval_hours * 3600.0)
@@ -1062,7 +1724,7 @@ pub(crate) fn run_tray(args: Args) -> Result<(), String> {
                 hwnd: hwnd as usize,
                 settings_hwnd: 0,
                 config_path,
-                cfg,
+                cfg: cfg.clone(),
                 fetching: false,
                 last_time: String::new(),
                 last_result: String::new(),
@@ -1076,12 +1738,57 @@ pub(crate) fn run_tray(args: Args) -> Result<(), String> {
                 ctl_retry: 0,
                 ctl_fetch_on_start: 0,
                 ctl_startup: 0,
+                ctl_status: 0,
+                ctl_test_btn: 0,
+                ctl_detect_btn: 0,
+                wizard_hwnd: 0,
+                wiz_page: 1,
+                wiz_title: 0,
+                wiz_desc: 0,
+                wiz_edcb_label: 0,
+                wiz_edcb: 0,
+                wiz_browse: 0,
+                wiz_url_label: 0,
+                wiz_url: 0,
+                wiz_test_btn: 0,
+                wiz_detect_btn: 0,
+                wiz_status: 0,
+                wiz_interval_label: 0,
+                wiz_interval: 0,
+                wiz_retry_label: 0,
+                wiz_retry: 0,
+                wiz_fetch_chk: 0,
+                wiz_startup_chk: 0,
+                wiz_summary: 0,
+                wiz_fetch_now_chk: 0,
+                wiz_cancel: 0,
+                wiz_back: 0,
+                wiz_next: 0,
+                detecting: false,
+                detect_target: None,
+                detect_outcome: None,
+                testing: false,
+                test_target: None,
+                test_result: None,
             });
         }
         tray_add(hwnd, IconState::Idle, "mirakurun-epg-edcb: 待機中");
         SetTimer(hwnd, TIMER_ID, 20_000, None);
-        if need_settings {
-            open_settings();
+        if need_wizard {
+            open_wizard();
+        } else if cfg.edcb_folder.is_empty()
+            || !detect::valid_edcb_folder(std::path::Path::new(&cfg.edcb_folder))
+        {
+            log_line(&format!(
+                "警告: EDCBフォルダ {} が見つかりません。トレイメニューの「セットアップ...」で確認してください",
+                cfg.edcb_folder
+            ));
+            tray_balloon(
+                hwnd,
+                "mirakurun-epg-edcb",
+                "EDCBフォルダが見つかりません。トレイメニューの「セットアップ...」で確認してください",
+                true,
+            );
         }
         let mut msg: MSG = std::mem::zeroed();
         loop {
